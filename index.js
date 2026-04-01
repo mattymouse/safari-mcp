@@ -640,7 +640,9 @@ async function extensionOrFallback(extensionType, extensionPayload, fallbackFn) 
   // Block operations on tabs not opened by this MCP session.
   // Once any tab has been opened via new_tab, ALL subsequent operations
   // must target an owned tab. This prevents navigating/clicking in user's tabs.
-  if (!_noOwnershipCheck.has(extensionType)) {
+  // Set SAFARI_MCP_ALLOW_USER_TABS=true to bypass (useful for Claude Code integration).
+  const bypassOwnership = process.env.SAFARI_MCP_ALLOW_USER_TABS === "true";
+  if (!bypassOwnership && !_noOwnershipCheck.has(extensionType)) {
     const currentUrl = safari.getActiveTabURL();
     if (_ownedTabURLs.size === 0 && _openedTabs.size === 0) {
       // No tabs opened yet — block everything except read-only ops
