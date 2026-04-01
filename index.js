@@ -7,6 +7,7 @@
 
 import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { StdioServerTransport } from "@modelcontextprotocol/sdk/server/stdio.js";
+import { StreamableHTTPServerTransport } from "@modelcontextprotocol/sdk/server/streamableHttp.js";
 import { z } from "zod";
 import * as safari from "./safari.js";
 import { WebSocketServer } from "ws";
@@ -691,11 +692,11 @@ async function extensionOrFallback(extensionType, extensionPayload, fallbackFn) 
 
 // Read version from package.json to avoid hardcoded mismatch
 const _pkgVersion = JSON.parse(readFileSync(join(dirname(fileURLToPath(import.meta.url)), 'package.json'), 'utf8')).version;
-const server = new McpServer({
-  name: "safari-mcp",
-  version: _pkgVersion,
-  description: "Safari browser automation - lightweight, keeps logins",
-});
+
+// ========== TOOL REGISTRATION ==========
+// Wrapped in a function so tools can be registered on multiple McpServer instances
+// (stdio for Code tab, HTTP for Chat tab connector).
+function registerTools(server) {
 
 // ========== NAVIGATION ==========
 
@@ -2045,8 +2046,88 @@ server.tool(
   }
 );
 
+} // end registerTools()
+
 // ========== START SERVER ==========
 
 _startMemoryMonitor();
+
+// Create stdio server (for Claude Code "Code" tab)
+const server = new McpServer({
+  name: "safari-mcp",
+  version: _pkgVersion,
+  description: "Safari browser automation - lightweight, keeps logins",
+});
+registerTools(server);
 const transport = new StdioServerTransport();
 await server.connect(transport);
+
+// ========== HTTP CONNECTOR (for Claude Code "Chat" tab) ==========
+const MCP_HTTP_PORT = parseInt(process.env.MCP_HTTP_PORT || "9225", 10);
+const httpSessions = new Map();
+
+const httpConnectorServer = createServer(async (req, res) => {
+  // CORS headers for local connector
+  res.setHeader('Access-Control-Allow-Origin', '*');
+  res.setHeader('Access-Control-Allow-Methods', 'GET, POST, DELETE, OPTIONS');
+  res.setHeader('Access-Control-Allow-Headers', 'Content-Type, mcp-session-id');
+  res.setHeader('Access-Control-Expose-Headers', 'mcp-session-id');
+
+  if (req.method === 'OPTIONS') {
+    res.writeHead(204);
+    res.end();
+    return;
+  }
+
+  const url = new URL(req.url, `http://localhost:${MCP_HTTP_PORT}`);
+  if (url.pathname !== '/mcp') {
+    res.writeHead(404);
+    res.end('Not found');
+    return;
+  }
+
+  const sessionId = req.headers['mcp-session-id'];
+
+  // Existing session
+  if (sessionId && httpSessions.has(sessionId)) {
+    const sessionTransport = httpSessions.get(sessionId);
+    await sessionTransport.handleRequest(req, res);
+    return;
+  }
+
+  // New session — create a fresh McpServer + transport pair
+  if (req.method === 'POST') {
+    const sessionTransport = new StreamableHTTPServerTransport({
+      sessionIdGenerator: () => randomUUID(),
+    });
+    const sessionServer = new McpServer({
+      name: "safari-mcp",
+      version: _pkgVersion,
+      description: "Safari browser automation - lightweight, keeps logins",
+    });
+    registerTools(sessionServer);
+    await sessionServer.connect(sessionTransport);
+
+    httpSessions.set(sessionTransport.sessionId, sessionTransport);
+    sessionTransport.onclose = () => {
+      httpSessions.delete(sessionTransport.sessionId);
+    };
+
+    await sessionTransport.handleRequest(req, res);
+    return;
+  }
+
+  res.writeHead(405);
+  res.end('Method not allowed');
+});
+
+httpConnectorServer.on('error', (err) => {
+  if (err.code === 'EADDRINUSE') {
+    console.error(`[Safari MCP] HTTP connector port ${MCP_HTTP_PORT} in use — HTTP connector disabled`);
+  } else {
+    console.error(`[Safari MCP] HTTP connector error: ${err.message}`);
+  }
+});
+httpConnectorServer.listen(MCP_HTTP_PORT, () => {
+  console.error(`[Safari MCP] HTTP connector listening on http://localhost:${MCP_HTTP_PORT}/mcp`);
+});
